@@ -2,10 +2,12 @@
 //!
 //! glibc and bionic hold a lock for the whole of a `dl_iterate_phdr` call,
 //! including while the callback runs, and `dlclose(3)` unmaps a module under
-//! the same lock. So the callback can read a listed module's program headers
-//! even while other threads load and unload modules.
+//! the same lock. FreeBSD's dynamic linker holds the listed module while the
+//! callback runs, and `dlclose` doesn't unmap a held module. So the callback
+//! can read a listed module's program headers even while other threads load
+//! and unload modules.
 //!
-//! The lock is recursive. A thread that is already inside `dlopen` or
+//! On glibc and bionic, the lock is recursive. A thread that is already inside `dlopen` or
 //! `dlclose`, for example in a malloc hook or a signal handler, gets it
 //! again without waiting, and can then see a half-updated list: glibc and
 //! bionic unmap a module before they unlink it, and bionic lists a new
@@ -17,8 +19,8 @@ use std::mem::offset_of;
 use object::LittleEndian;
 use object::elf::ProgramHeader64;
 
-/// The start of `struct dl_phdr_info` from `<link.h>`, the same on glibc and
-/// on 64-bit bionic. `adds` and `subs` are only present if the size passed to
+/// The start of `struct dl_phdr_info` from `<link.h>`, the same on glibc,
+/// FreeBSD and 64-bit bionic. `adds` and `subs` are only present if the size passed to
 /// the callback covers them: always on glibc, from API level 30 on Android.
 #[repr(C)]
 pub struct DlPhdrInfo {

@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 case "$(uname -s)" in
-Linux)
+Linux | FreeBSD)
 	out="${CARGO_TARGET_DIR:-target}/test-fixtures"
 	mkdir -p "$out"
 	"${CC:-cc}" -shared -fPIC -O1 -o "$out/libframehop_unload_test.so" tests/fixtures/unloadable.c

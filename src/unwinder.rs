@@ -8,17 +8,17 @@ use framehop::{
     UnwindRegsNative, UnwinderNative,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use crate::dynamic_linker::{self, LoadCounters, LoadedModule as ListedModule};
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use crate::elf::get_module_elf;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use crate::elf_file::{MapError, ModuleSource, borrow_vdso, find_module_sources, map_module_file};
 #[cfg(target_os = "macos")]
 use crate::macho::get_module_macho;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use object::LittleEndian;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use object::elf::ProgramHeader64;
 
 use super::module_data::{ModuleDataSlice, RawModuleData};
@@ -27,7 +27,8 @@ use super::module_data::{ModuleDataSlice, RawModuleData};
 ///
 /// It knows the process's modules and their unwind information. Keep it up
 /// to date with `add_module_macho` and `remove_module_macho` on macOS, and
-/// with `scan_loaded_modules` and `apply_module_scan` on Linux and Android.
+/// with `scan_loaded_modules` and `apply_module_scan` on Linux, Android and
+/// FreeBSD.
 ///
 /// # Serialization contract
 ///
@@ -54,7 +55,7 @@ use super::module_data::{ModuleDataSlice, RawModuleData};
 /// taking that mutex both in the dyld add and remove callbacks and on the
 /// sampler thread, before it suspends the thread to walk.
 ///
-/// # Linux and Android
+/// # Linux, Android and FreeBSD
 ///
 /// There are no notifications for module loads and unloads, and `dlclose`
 /// can unmap a module at any time. So walks never read a loaded module's
@@ -69,7 +70,7 @@ pub struct Unwinder {
     /// The start addresses of the ranges added with
     /// `add_code_range_with_eh_frame`.
     code_ranges: HashSet<u64>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     elf: ElfModuleList,
 }
 
@@ -79,13 +80,16 @@ struct LoadedModule {
     /// `remove_module` takes. It differs from the base AVMA for an ELF
     /// module whose first `PT_LOAD` has a nonzero `p_vaddr`.
     framehop_key: u64,
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     name: String,
 }
 
 /// What a module scan needs to know about the ELF modules, keyed by
 /// `dlpi_addr` like `Unwinder::all_modules`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[derive(Default)]
 struct ElfModuleList {
     identities: HashMap<usize, ElfModuleIdentity>,
@@ -101,7 +105,7 @@ struct ElfModuleList {
 /// Identifies a loaded ELF module: a module loaded at the same address as an
 /// unloaded one has a different program header table, or one at a different
 /// address, unless it is the same file.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 struct ElfModuleIdentity {
     phdrs_ptr: usize,
     phdrs: Vec<ProgramHeader64<LittleEndian>>,
@@ -112,7 +116,7 @@ struct ElfModuleIdentity {
     seen_in_scan: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 impl ElfModuleIdentity {
     fn matches(&self, module: &ListedModule) -> bool {
         self.phdrs_ptr == module.phdrs_ptr
@@ -126,7 +130,7 @@ impl ElfModuleIdentity {
 ///
 /// It is `#[repr(C)]` so that an embedder can copy it across an FFI; the
 /// fields are not meant to be read.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ModuleListVersion {
@@ -136,7 +140,7 @@ pub struct ModuleListVersion {
     scan_time: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 impl ModuleListVersion {
     fn new(counters: Option<LoadCounters>, scan_time: u64) -> Self {
         match counters {
@@ -165,13 +169,13 @@ impl ModuleListVersion {
 
 /// A copy of the dynamic linker's module list, from [`scan_loaded_modules`].
 /// Pass it to [`Unwinder::apply_module_scan`].
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub struct ElfModuleScan {
     scan: dynamic_linker::ModuleScan,
     time: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 impl std::fmt::Debug for ElfModuleScan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ElfModuleScan")
@@ -184,11 +188,11 @@ impl std::fmt::Debug for ElfModuleScan {
 /// whether the module list changed. A full scan takes 0.1-0.3 ms on a phone
 /// with 300 modules, too long to repeat for every sample. Waiting is safe:
 /// a module that was unloaded in between gives wrong frames at worst.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 const RESCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Nanoseconds on a monotonic clock, never 0.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn scan_clock() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let nanos = START
@@ -215,7 +219,7 @@ fn scan_clock() -> u64 {
 /// in a malloc hook or a signal handler, because the dynamic linker's list
 /// can then contain a module that is not mapped. A sampler thread that never
 /// loads modules itself is fine.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[must_use]
 pub unsafe fn scan_loaded_modules(since: ModuleListVersion) -> Option<ElfModuleScan> {
     let time = scan_clock();
@@ -257,7 +261,8 @@ impl UnwinderCache {
 /// The register values of the thread whose stack is walked, at the moment it
 /// was interrupted.
 ///
-/// Get them from the signal handler's `ucontext_t` on Linux and Android, or
+/// Get them from the signal handler's `ucontext_t` on Linux, Android and
+/// FreeBSD, or
 /// from `thread_get_state` on macOS.
 #[cfg(target_arch = "aarch64")]
 #[derive(Debug, Clone)]
@@ -291,7 +296,8 @@ impl Regs {
 /// The register values of the thread whose stack is walked, at the moment it
 /// was interrupted.
 ///
-/// Get them from the signal handler's `ucontext_t` on Linux and Android, or
+/// Get them from the signal handler's `ucontext_t` on Linux, Android and
+/// FreeBSD, or
 /// from `thread_get_state` on macOS.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone)]
@@ -381,7 +387,7 @@ impl std::error::Error for AddModuleError {}
 
 /// The address of the first byte of the module's lowest `PT_LOAD`, and that
 /// segment's file offset.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn first_load(module: &ListedModule) -> Option<(u64, u64)> {
     let endian = LittleEndian;
     module
@@ -420,7 +426,7 @@ impl Unwinder {
             framehop: UnwinderNative::new(),
             all_modules: HashMap::new(),
             code_ranges: HashSet::new(),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
             elf: ElfModuleList::default(),
         }
     }
@@ -495,7 +501,7 @@ impl Unwinder {
 
     /// The version of the module list that this unwinder has applied. Pass it
     /// to [`scan_loaded_modules`] to find out whether there is anything new.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[must_use]
     pub fn module_list_version(&self) -> ModuleListVersion {
         // A pending retry needs a scan even if the counters are unchanged.
@@ -510,9 +516,9 @@ impl Unwinder {
     /// Brings the module list in line with `scan`: removes the modules that
     /// it doesn't list, and maps the files of the modules that are new.
     ///
-    /// This reads `/proc/self/maps`, opens files and allocates, so don't call
+    /// This reads the process's memory map, opens files and allocates, so don't call
     /// it while a thread that may hold a lock inside those is suspended.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub fn apply_module_scan(&mut self, scan: ElfModuleScan) {
         let ElfModuleScan { scan, time } = scan;
         for identity in self.elf.identities.values_mut() {
@@ -583,7 +589,7 @@ impl Unwinder {
         self.elf.retry_pending = retry_pending;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn add_elf_module(
         &mut self,
         module: &ListedModule,
@@ -609,7 +615,7 @@ impl Unwinder {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn remove_elf_module(&mut self, base: usize) {
         let Some(identity) = self.elf.identities.remove(&base) else {
             return;
@@ -733,7 +739,10 @@ impl Unwinder {
         let loaded = LoadedModule {
             data: module_data,
             framehop_key: module.avma_range().start,
-            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+            #[cfg(all(
+                test,
+                any(target_os = "linux", target_os = "android", target_os = "freebsd")
+            ))]
             name: module.name().to_owned(),
         };
         let prev_val = self.all_modules.insert(base_addr, loaded);
@@ -1005,20 +1014,21 @@ mod code_range_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
 mod elf_tests {
     use super::*;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[link(name = "dl")]
+    #[cfg_attr(any(target_os = "linux", target_os = "android"), link(name = "dl"))]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;
-        fn getauxval(kind: u64) -> u64;
     }
     const RTLD_NOW: c_int = 2;
-    const AT_SYSINFO_EHDR: u64 = 33;
 
     // Build tests/fixtures/unloadable.c and point this variable at the
     // result, or use scripts/test.sh. Run with --test-threads=1: the tests
@@ -1096,7 +1106,7 @@ mod elf_tests {
             start.elapsed()
         );
         assert!(!unwinder.all_modules.is_empty());
-        // glibc and API level 30+ have the counters, so a second scan finds
+        // glibc, FreeBSD and API level 30+ have the counters, so a second scan finds
         // nothing to do.
         assert!(!refresh(&mut unwinder));
     }
@@ -1114,10 +1124,10 @@ mod elf_tests {
 
     #[test]
     fn vdso_is_read_in_place() {
-        let vdso = unsafe { getauxval(AT_SYSINFO_EHDR) } as usize;
-        if vdso == 0 {
+        let Some(vdso) = crate::elf_file::vdso_address() else {
             return;
-        }
+        };
+        let vdso = vdso as usize;
         let mut unwinder = Unwinder::new();
         refresh(&mut unwinder);
         assert!(

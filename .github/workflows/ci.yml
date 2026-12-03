@@ -31,6 +31,19 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
 
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            cargo clippy --all-targets -- -D warnings
+            scripts/test.sh
+
   untested-targets:
     runs-on: ubuntu-latest
     strategy:

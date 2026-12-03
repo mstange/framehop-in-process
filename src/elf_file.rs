@@ -8,8 +8,9 @@
 //! vDSO has no file but is never unmapped, so it is read in place. Other
 //! modules without a file are skipped.
 //!
-//! The file is found through `/proc/self/maps`, not `dlpi_name`, because a
-//! library loaded from inside an APK starts at an offset in the APK, and
+//! The file is found through the process's memory map (`/proc/self/maps` on
+//! Linux and Android, `KERN_PROC_VMMAP` on FreeBSD), not `dlpi_name`, because
+//! a library loaded from inside an APK starts at an offset in the APK, and
 //! `dlpi_name` is empty for the main executable. The opened file must be the
 //! one that is mapped, and its program header table must match the loaded
 //! module's, so a file replaced on disk is rejected.
@@ -41,13 +42,82 @@ unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
     -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn getauxval(kind: u64) -> u64;
 }
 
 const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-const AT_PAGESZ: u64 = 6;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn page_size() -> u64 {
+    const AT_PAGESZ: u64 = 6;
+    unsafe { getauxval(AT_PAGESZ) }
+}
+
+#[cfg(target_os = "freebsd")]
+fn page_size() -> u64 {
+    let mut page_size: std::ffi::c_int = 0;
+    let size = std::ffi::c_int::try_from(size_of_val(&page_size)).unwrap();
+    let result = unsafe { libc::elf_aux_info(libc::AT_PAGESZ, (&raw mut page_size).cast(), size) };
+    if result == 0 {
+        u64::try_from(page_size).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// The address of the vDSO's ELF header, if the kernel provides a vDSO.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub fn vdso_address() -> Option<u64> {
+    const AT_SYSINFO_EHDR: u64 = 33;
+    Some(unsafe { getauxval(AT_SYSINFO_EHDR) }).filter(|&addr| addr != 0)
+}
+
+/// The address of the vDSO's ELF header, if the kernel provides a vDSO.
+///
+/// This reads the auxiliary vector with `sysctl(KERN_PROC_AUXV)`, because
+/// `elf_aux_info(3)` doesn't return `AT_KPRELOAD`.
+#[cfg(target_os = "freebsd")]
+pub fn vdso_address() -> Option<u64> {
+    /// `Elf64_Auxinfo`.
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct AuxInfo {
+        kind: u64,
+        value: u64,
+    }
+    // From FreeBSD's <sys/elf_common.h>. libc doesn't define it.
+    const AT_KPRELOAD: u64 = 34;
+
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_AUXV,
+        unsafe { libc::getpid() },
+    ];
+    let mut auxv = vec![AuxInfo { kind: 0, value: 0 }; 256];
+    let mut len = size_of_val(auxv.as_slice());
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_ptr(),
+            4,
+            auxv.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    auxv[..len / size_of::<AuxInfo>()]
+        .iter()
+        .find(|entry| entry.kind == AT_KPRELOAD)
+        .map(|entry| entry.value)
+        .filter(|&addr| addr != 0)
+}
 
 /// A read-only `PT_LOAD` segment and where its file bytes start in the
 /// module's `RawModuleData`.
@@ -56,13 +126,13 @@ pub struct LoadSegment {
     pub data_offset: usize,
 }
 
-/// The file behind a module, from `/proc/self/maps`.
+/// The file behind a module, from the process's memory map.
 pub struct ModuleFile {
     pub path: String,
     /// The file offset of the ELF header.
     pub elf_offset: u64,
-    dev_major: u64,
-    dev_minor: u64,
+    /// The `st_dev` and `st_ino` of the file.
+    dev: u64,
     inode: u64,
 }
 
@@ -86,82 +156,195 @@ fn io_error(error: &std::io::Error) -> MapError {
     }
 }
 
-/// The major and minor numbers of a Linux `dev_t`, as in glibc's
-/// `gnu_dev_major` and `gnu_dev_minor`.
-fn dev_major_minor(dev: u64) -> (u64, u64) {
-    (
-        ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff),
-        ((dev >> 12) & 0xffff_ff00) | (dev & 0xff),
-    )
-}
-
 /// Where a module's bytes come from.
 pub enum ModuleSource {
     File(ModuleFile),
     Vdso,
 }
 
+/// One mapping in the process's memory map.
+struct Mapping {
+    range: Range<u64>,
+    /// The file offset of `range.start`.
+    offset: u64,
+    kind: MappingKind,
+}
+
+enum MappingKind {
+    Vdso,
+    /// A mapping of a file that is still at `path`.
+    File {
+        path: String,
+        dev: u64,
+        inode: u64,
+    },
+    Other,
+}
+
+/// A Linux `dev_t` from its major and minor numbers, as in glibc's and
+/// bionic's `makedev`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn makedev(major: u64, minor: u64) -> u64 {
+    ((major & 0xffff_f000) << 32)
+        | ((major & 0xfff) << 8)
+        | ((minor & 0xffff_ff00) << 12)
+        | (minor & 0xff)
+}
+
+/// Parses a line of `/proc/self/maps`: `start-end perms offset dev inode
+/// [path]`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_maps_line(line: &str) -> Option<Mapping> {
+    let mut fields = line.split_ascii_whitespace();
+    let range = fields.next()?;
+    let _perms = fields.next()?;
+    let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
+    let dev = fields.next()?;
+    let inode = fields.next()?;
+    let path = fields.collect::<Vec<_>>().join(" ");
+    let (start, end) = range.split_once('-')?;
+    let range = u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?;
+    let kind = if path == "[vdso]" {
+        MappingKind::Vdso
+    } else if inode != "0" && path.starts_with('/') && !path.ends_with(" (deleted)") {
+        let (major, minor) = dev.split_once(':')?;
+        MappingKind::File {
+            path,
+            dev: makedev(
+                u64::from_str_radix(major, 16).ok()?,
+                u64::from_str_radix(minor, 16).ok()?,
+            ),
+            inode: inode.parse().ok()?,
+        }
+    } else {
+        MappingKind::Other
+    };
+    Some(Mapping {
+        range,
+        offset,
+        kind,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn memory_map() -> Result<Vec<Mapping>, ()> {
+    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|_| ())?;
+    Ok(maps.lines().filter_map(parse_maps_line).collect())
+}
+
+/// The memory map from `sysctl(KERN_PROC_VMMAP)`, which is what
+/// `kinfo_getvmmap(3)` reads.
+#[cfg(target_os = "freebsd")]
+fn memory_map() -> Result<Vec<Mapping>, ()> {
+    use std::ptr::{null, null_mut};
+
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_VMMAP,
+        unsafe { libc::getpid() },
+    ];
+    let mut buf = Vec::<u8>::new();
+    loop {
+        let mut len = 0;
+        if unsafe { libc::sysctl(mib.as_ptr(), 4, null_mut(), &raw mut len, null(), 0) } != 0 {
+            return Err(());
+        }
+        // The map can grow before the second call.
+        len = len * 4 / 3;
+        buf.resize(len, 0);
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_ptr(),
+                4,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                null(),
+                0,
+            )
+        };
+        if result == 0 {
+            buf.truncate(len);
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return Err(());
+        }
+    }
+
+    let vdso = vdso_address();
+    let mut mappings = Vec::new();
+    let mut rest = &buf[..];
+    // Each record is a `kinfo_vmentry` that ends after its path.
+    while let Some(size) = rest.get(..4) {
+        let Ok(size) = usize::try_from(i32::from_ne_bytes(size.try_into().unwrap())) else {
+            break;
+        };
+        if size < std::mem::offset_of!(libc::kinfo_vmentry, kve_path) || size > rest.len() {
+            break;
+        }
+        let mut entry: libc::kinfo_vmentry = unsafe { std::mem::zeroed() };
+        let copied = size.min(size_of::<libc::kinfo_vmentry>());
+        unsafe {
+            std::ptr::copy_nonoverlapping(rest.as_ptr(), (&raw mut entry).cast::<u8>(), copied);
+        }
+        rest = &rest[size..];
+
+        let range = entry.kve_start..entry.kve_end;
+        let path_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(entry.kve_path.as_ptr().cast(), size_of_val(&entry.kve_path))
+        };
+        let path = std::ffi::CStr::from_bytes_until_nul(path_bytes)
+            .ok()
+            .and_then(|path| path.to_str().ok())
+            .unwrap_or("");
+        let kind = if vdso.is_some_and(|vdso| range.contains(&vdso)) {
+            MappingKind::Vdso
+        } else if entry.kve_type == libc::KVME_TYPE_VNODE && path.starts_with('/') {
+            MappingKind::File {
+                path: path.to_owned(),
+                dev: entry.kve_vn_fsid,
+                inode: entry.kve_vn_fileid,
+            }
+        } else {
+            MappingKind::Other
+        };
+        mappings.push(Mapping {
+            range,
+            offset: entry.kve_offset,
+            kind,
+        });
+    }
+    Ok(mappings)
+}
+
 /// Finds the source of each module, given the address of the first byte of
 /// its first `PT_LOAD` and that segment's `p_offset`. The source is `None`
-/// for an address without a file-backed or vDSO mapping. Fails if
-/// `/proc/self/maps` can't be read.
+/// for an address without a file-backed or vDSO mapping. Fails if the
+/// process's memory map can't be read.
 pub fn find_module_sources(modules: &[(u64, u64)]) -> Result<Vec<Option<ModuleSource>>, ()> {
     let mut sources: Vec<Option<ModuleSource>> = modules.iter().map(|_| None).collect();
-    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|_| ())?;
-    for line in maps.lines() {
-        // start-end perms offset dev inode [path]
-        let mut fields = line.split_ascii_whitespace();
-        let (Some(range), Some(_perms), Some(offset), Some(dev), Some(inode)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        let path = fields.collect::<Vec<_>>().join(" ");
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end), Ok(offset)) = (
-            u64::from_str_radix(start, 16),
-            u64::from_str_radix(end, 16),
-            u64::from_str_radix(offset, 16),
-        ) else {
-            continue;
-        };
+    for mapping in memory_map()? {
         for (source, &(addr, first_load_offset)) in sources.iter_mut().zip(modules) {
-            if source.is_some() || !(start..end).contains(&addr) {
+            if source.is_some() || !mapping.range.contains(&addr) {
                 continue;
             }
-            if path == "[vdso]" {
-                *source = Some(ModuleSource::Vdso);
-            } else if inode != "0" && path.starts_with('/') && !path.ends_with(" (deleted)") {
-                let Some(elf_offset) = (offset + (addr - start)).checked_sub(first_load_offset)
-                else {
-                    continue;
-                };
-                let Some((Ok(dev_major), Ok(dev_minor))) =
-                    dev.split_once(':').map(|(major, minor)| {
-                        (
-                            u64::from_str_radix(major, 16),
-                            u64::from_str_radix(minor, 16),
-                        )
-                    })
-                else {
-                    continue;
-                };
-                let Ok(inode) = inode.parse() else {
-                    continue;
-                };
-                *source = Some(ModuleSource::File(ModuleFile {
-                    path: path.clone(),
-                    elf_offset,
-                    dev_major,
-                    dev_minor,
-                    inode,
-                }));
+            match &mapping.kind {
+                MappingKind::Vdso => *source = Some(ModuleSource::Vdso),
+                MappingKind::File { path, dev, inode } => {
+                    let Some(elf_offset) = (mapping.offset + (addr - mapping.range.start))
+                        .checked_sub(first_load_offset)
+                    else {
+                        continue;
+                    };
+                    *source = Some(ModuleSource::File(ModuleFile {
+                        path: path.clone(),
+                        elf_offset,
+                        dev: *dev,
+                        inode: *inode,
+                    }));
+                }
+                MappingKind::Other => {}
             }
         }
     }
@@ -191,9 +374,7 @@ pub fn map_module_file(
 
     let f = File::open(&file.path).map_err(|e| io_error(&e))?;
     let metadata = f.metadata().map_err(|e| io_error(&e))?;
-    if metadata.ino() != file.inode
-        || dev_major_minor(metadata.dev()) != (file.dev_major, file.dev_minor)
-    {
+    if metadata.ino() != file.inode || metadata.dev() != file.dev {
         return Err(Unsupported);
     }
     let file_len = metadata.len();
@@ -232,7 +413,7 @@ pub fn map_module_file(
         .map(|(_, off, size)| off.checked_add(size))
         .try_fold(0, |max, end| end.map(|end| max.max(end)))
         .ok_or(Unsupported)?;
-    let page_size = unsafe { getauxval(AT_PAGESZ) }.max(4096);
+    let page_size = page_size().max(4096);
     let map_start = file.elf_offset.checked_add(lo).ok_or(Unsupported)? & !(page_size - 1);
     let map_end = file.elf_offset.checked_add(hi).ok_or(Unsupported)?;
     if map_end > file_len {

@@ -12,18 +12,19 @@ for the in-process case.
 ## Supported targets
 
 At the moment, framehop-in-process supports `aarch64` and `x86_64` on macOS,
-Linux and Android. It also supports `riscv64` and `loongarch64` on Linux. These
-two are built but never tested. 32-bit targets and Windows are not supported.
+Linux, Android and FreeBSD. It also supports `riscv64` and `loongarch64` on
+Linux. These two are built but never tested. 32-bit targets and Windows are not
+supported.
 
 ## Functionality
 
 - Keeping track of modules: We need to list the loaded modules, and notice
   when the list changes. On macOS, you pass in the images from dyld's add and
-  remove callbacks. On Linux and Android, the crate copies the dynamic linker's
-  module list. It notices loads and unloads cheaply: with glibc, and with bionic
-  from Android 11 (API level 30), it compares the dynamic linker's load
-  counters. Without them, it rescans at most every 100 ms.
-- Safe stackwalking while a library is being unloaded: On Linux and Android, `dlclose`
+  remove callbacks. On Linux, Android and FreeBSD, the crate copies the dynamic
+  linker's module list. It notices loads and unloads cheaply: with glibc, on
+  FreeBSD, and with bionic from Android 11 (API level 30), it compares the
+  dynamic linker's load counters. Without them, it rescans at most every 100 ms.
+- Safe stackwalking while a library is being unloaded: On Linux, Android and FreeBSD, `dlclose`
   can unmap a library at any time, and there is no notification. So walks never
   read a loaded library's memory. The crate reads unwind information from its
   own read-only mapping of each library's file, and keeps that mapping until
@@ -45,7 +46,7 @@ crate.
 
 ## Example
 
-A sampler thread on Linux or Android takes a sample like this. Suspending the
+A sampler thread on Linux, Android or FreeBSD takes a sample like this. Suspending the
 thread and reading its registers is up to you. A common way is to send the
 thread a signal, and to have the signal handler copy the registers out of its
 `ucontext_t` and wait until the sampler is done.

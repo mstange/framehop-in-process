@@ -8,11 +8,11 @@ use std::sync::Arc;
 pub struct RawModuleData {
     base_ptr: *const u8,
     pub(crate) byte_len: usize,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     backing: Backing,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[derive(Debug)]
 enum Backing {
     /// Memory owned by someone else, such as a loaded module's image.
@@ -31,7 +31,7 @@ impl RawModuleData {
         Self {
             base_ptr,
             byte_len,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
             backing: Backing::Borrowed,
         }
     }
@@ -43,7 +43,7 @@ impl RawModuleData {
     ///
     /// `addr..addr + len` must be a readable mapping that nothing else
     /// unmaps, and whose contents nothing changes.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub unsafe fn from_mapping(addr: *const u8, len: usize) -> Self {
         Self {
             base_ptr: addr,
@@ -80,7 +80,7 @@ impl RawModuleData {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 impl Drop for RawModuleData {
     fn drop(&mut self) {
         if let Backing::Mapping = self.backing {
