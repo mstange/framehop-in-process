@@ -321,6 +321,40 @@ impl Regs {
     }
 }
 
+/// The register values of the thread whose stack is walked, at the moment it
+/// was interrupted.
+///
+/// Get them from the signal handler's `ucontext_t`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone)]
+pub struct Regs {
+    pc: u64,
+    ra: u64,
+    sp: u64,
+    fp: u64,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Regs {
+    /// Creates the register set from the program counter, the return address
+    /// register (`ra`), the stack pointer and the frame pointer (`s0` on
+    /// riscv64, `$fp` on loongarch64).
+    #[must_use]
+    pub fn new(pc: u64, ra: u64, sp: u64, fp: u64) -> Self {
+        Self { pc, ra, sp, fp }
+    }
+
+    fn ip(&self) -> u64 {
+        self.pc
+    }
+    fn sp(&self) -> u64 {
+        self.sp
+    }
+    fn to_framehop_regs(&self) -> UnwindRegsNative {
+        UnwindRegsNative::new(self.ra, self.sp, self.fp)
+    }
+}
+
 /// The error type for [`Unwinder::add_module_macho`].
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -792,6 +826,18 @@ mod code_range_tests {
     const DWARF_SP: gimli::Register = gimli::X86_64::RSP;
     #[cfg(target_arch = "x86_64")]
     const DWARF_RA: gimli::Register = gimli::X86_64::RA;
+    #[cfg(target_arch = "riscv64")]
+    const DWARF_FP: gimli::Register = gimli::RiscV::S0;
+    #[cfg(target_arch = "riscv64")]
+    const DWARF_SP: gimli::Register = gimli::RiscV::SP;
+    #[cfg(target_arch = "riscv64")]
+    const DWARF_RA: gimli::Register = gimli::RiscV::RA;
+    #[cfg(target_arch = "loongarch64")]
+    const DWARF_FP: gimli::Register = gimli::LoongArch::FP;
+    #[cfg(target_arch = "loongarch64")]
+    const DWARF_SP: gimli::Register = gimli::LoongArch::SP;
+    #[cfg(target_arch = "loongarch64")]
+    const DWARF_RA: gimli::Register = gimli::LoongArch::RA;
 
     const CODE: std::ops::Range<u64> = 0x1000_0000..0x2000_0000;
 
@@ -819,7 +865,7 @@ mod code_range_tests {
 
     fn walk(unwinder: &Unwinder, stack: &[usize], pc: u64, fp: u64) -> Vec<(u64, u64)> {
         let sp = stack.as_ptr() as u64;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "x86_64"))]
         let regs = Regs::new(pc, 0xbad, sp, fp);
         #[cfg(target_arch = "x86_64")]
         let regs = Regs::new(pc, sp, fp);
@@ -949,7 +995,7 @@ mod code_range_tests {
     fn empty_output_buffers() {
         let unwinder = Unwinder::new();
         let stack = vec![0usize; 8];
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "x86_64"))]
         let regs = Regs::new(0x1000, 0, stack.as_ptr() as u64, 0);
         #[cfg(target_arch = "x86_64")]
         let regs = Regs::new(0x1000, stack.as_ptr() as u64, 0);
@@ -1143,6 +1189,28 @@ mod elf_tests {
                     );
                 }
                 (sp, Regs::new(ip, sp, bp))
+            };
+            #[cfg(target_arch = "riscv64")]
+            let (sp, regs) = {
+                let (pc, ra, sp, fp): (u64, u64, u64, u64);
+                unsafe {
+                    std::arch::asm!(
+                        "auipc {pc}, 0", "mv {ra}, ra", "mv {sp}, sp", "mv {fp}, s0",
+                        pc = out(reg) pc, ra = out(reg) ra, sp = out(reg) sp, fp = out(reg) fp,
+                    );
+                }
+                (sp, Regs::new(pc, ra, sp, fp))
+            };
+            #[cfg(target_arch = "loongarch64")]
+            let (sp, regs) = {
+                let (pc, ra, sp, fp): (u64, u64, u64, u64);
+                unsafe {
+                    std::arch::asm!(
+                        "pcaddi {pc}, 0", "move {ra}, $ra", "move {sp}, $sp", "move {fp}, $fp",
+                        pc = out(reg) pc, ra = out(reg) ra, sp = out(reg) sp, fp = out(reg) fp,
+                    );
+                }
+                (sp, Regs::new(pc, ra, sp, fp))
             };
             let start = (sp as usize - stack.as_ptr() as usize) / 8;
             let mut pcs = [0usize; 64];

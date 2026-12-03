@@ -31,9 +31,10 @@
 //! - **No `.debug_frame`.** No `PT_LOAD` covers it. Fine on Linux:
 //!   `.eh_frame` is always emitted for C/C++/Rust.
 //! - **`.eh_frame_hdr` encoding restriction.** Only
-//!   `DW_EH_PE_pcrel | DW_EH_PE_sdata4` is decoded. GCC, Clang and LLD emit
-//!   this encoding on `x86_64` and aarch64. Other encodings mean the module
-//!   silently gets no `.eh_frame` and framehop can't unwind through it.
+//!   `DW_EH_PE_pcrel | DW_EH_PE_sdata4` is decoded. GNU ld and LLD emit
+//!   this encoding on all the architectures this crate supports. Other
+//!   encodings mean the module silently gets no `.eh_frame` and framehop
+//!   can't unwind through it.
 //! - **Upside: works on section-stripped binaries.** Section headers can
 //!   legally be stripped (some Android AOSP builds do this). Program
 //!   headers must stay for the loader to work, so we're unaffected.
@@ -196,8 +197,8 @@ fn decode_eh_frame_ptr(hdr_bytes: &[u8], hdr_svma_start: u64) -> Option<u64> {
     }
     let eh_frame_ptr_enc = hdr_bytes[1];
     if eh_frame_ptr_enc != (DW_EH_PE_PCREL | DW_EH_PE_SDATA4) {
-        // Only the common LSB encoding is handled. This matches what all
-        // GCC/Clang/LLD-produced binaries emit on Linux x86_64 and aarch64.
+        // Only the common LSB encoding is handled. GNU ld and LLD always
+        // emit it.
         return None;
     }
 

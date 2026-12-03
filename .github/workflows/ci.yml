@@ -31,6 +31,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
 
+  untested-targets:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [riscv64gc-unknown-linux-gnu, loongarch64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - name: Clippy
+        run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
+
   unsupported-target:
     runs-on: ubuntu-latest
     steps:
