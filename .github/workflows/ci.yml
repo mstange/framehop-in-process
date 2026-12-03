@@ -55,6 +55,20 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
 
+  # mips64el is a tier 3 target: it has no prebuilt standard library, and
+  # inline assembly on it, which the tests use, is unstable.
+  untested-tier3-target:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, clippy
+      - name: Clippy
+        run: cargo clippy -Zbuild-std --all-targets --target mips64el-unknown-linux-gnuabi64 -- -D warnings
+      - name: Build
+        run: cargo build -Zbuild-std --lib --target mips64el-unknown-linux-gnuabi64
+
   unsupported-target:
     runs-on: ubuntu-latest
     steps:

@@ -12,9 +12,12 @@
         target_arch = "aarch64",
         target_arch = "x86_64",
         target_arch = "riscv64",
-        target_arch = "loongarch64"
+        target_arch = "loongarch64",
+        all(target_arch = "mips64", target_endian = "little")
     )
 ))]
+// Inline assembly on mips64 is unstable. Only the tests use it.
+#![cfg_attr(all(test, target_arch = "mips64"), feature(asm_experimental_arch))]
 #![warn(missing_debug_implementations)]
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]

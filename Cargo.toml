@@ -29,7 +29,7 @@ module_name_repetitions = "allow"
 # FreeBSD.
 
 [target.'cfg(target_os = "macos")'.dependencies.framehop]
-version = "0.17"
+version = "0.17.1"
 default-features = false
 features = ["std", "macho"]
 
@@ -39,7 +39,7 @@ default-features = false
 features = ["std", "read_core", "macho", "unaligned"]
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.framehop]
-version = "0.17"
+version = "0.17.1"
 default-features = false
 features = ["std"]
 

@@ -331,7 +331,11 @@ impl Regs {
 /// was interrupted.
 ///
 /// Get them from the signal handler's `ucontext_t`.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "mips64"
+))]
 #[derive(Debug, Clone)]
 pub struct Regs {
     pc: u64,
@@ -340,11 +344,15 @@ pub struct Regs {
     fp: u64,
 }
 
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "mips64"
+))]
 impl Regs {
     /// Creates the register set from the program counter, the return address
     /// register (`ra`), the stack pointer and the frame pointer (`s0` on
-    /// riscv64, `$fp` on loongarch64).
+    /// riscv64, `$fp` on loongarch64 and mips64).
     #[must_use]
     pub fn new(pc: u64, ra: u64, sp: u64, fp: u64) -> Self {
         Self { pc, ra, sp, fp }
@@ -847,6 +855,12 @@ mod code_range_tests {
     const DWARF_SP: gimli::Register = gimli::LoongArch::SP;
     #[cfg(target_arch = "loongarch64")]
     const DWARF_RA: gimli::Register = gimli::LoongArch::RA;
+    #[cfg(target_arch = "mips64")]
+    const DWARF_FP: gimli::Register = gimli::MIPS::FP;
+    #[cfg(target_arch = "mips64")]
+    const DWARF_SP: gimli::Register = gimli::MIPS::SP;
+    #[cfg(target_arch = "mips64")]
+    const DWARF_RA: gimli::Register = gimli::MIPS::RA;
 
     const CODE: std::ops::Range<u64> = 0x1000_0000..0x2000_0000;
 
@@ -1217,6 +1231,22 @@ mod elf_tests {
                 unsafe {
                     std::arch::asm!(
                         "pcaddi {pc}, 0", "move {ra}, $ra", "move {sp}, $sp", "move {fp}, $fp",
+                        pc = out(reg) pc, ra = out(reg) ra, sp = out(reg) sp, fp = out(reg) fp,
+                    );
+                }
+                (sp, Regs::new(pc, ra, sp, fp))
+            };
+            #[cfg(target_arch = "mips64")]
+            let (sp, regs) = {
+                let (pc, ra, sp, fp): (u64, u64, u64, u64);
+                // mips64r2 has no PC-relative addressing. `bal` puts the address
+                // after its delay slot into $ra, which is restored afterwards.
+                unsafe {
+                    std::arch::asm!(
+                        ".set push", ".set noreorder",
+                        "move {ra}, $ra", "move {sp}, $sp", "move {fp}, $fp",
+                        "bal 2f", "nop", "2:", "move {pc}, $ra", "move $ra, {ra}",
+                        ".set pop",
                         pc = out(reg) pc, ra = out(reg) ra, sp = out(reg) sp, fp = out(reg) fp,
                     );
                 }

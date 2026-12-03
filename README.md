@@ -12,8 +12,8 @@ for the in-process case.
 ## Supported targets
 
 At the moment, framehop-in-process supports `aarch64` and `x86_64` on macOS,
-Linux, Android and FreeBSD. It also supports `riscv64` and `loongarch64` on
-Linux. These two are built but never tested. 32-bit targets and Windows are not
+Linux, Android and FreeBSD. It also supports `riscv64`, `loongarch64` and
+little-endian `mips64` on Linux. These three are built but never tested. 32-bit targets and Windows are not
 supported.
 
 ## Functionality
@@ -94,7 +94,7 @@ fn sample(
 addresses, from the innermost frame to the outermost.
 
 On `x86_64`, `Regs::new` takes the instruction pointer, the stack pointer and the
-frame pointer. On `riscv64` and `loongarch64`, it takes the same registers as on
+frame pointer. On `riscv64`, `loongarch64` and `mips64`, it takes the same registers as on
 `aarch64`: the program counter, the return address register `ra`, the stack
 pointer and the frame pointer.
 
