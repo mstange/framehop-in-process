@@ -1,12 +1,81 @@
 //! Mappings of loaded ELF modules' files that stay valid after the module is
 //! unloaded.
 //!
-//! Stack walks never read a loaded module's own memory, which `dlclose` can
-//! unmap at any time. Instead, each module's read-only segments are read from
-//! a separate read-only mapping of the module's file, which only this crate
-//! unmaps. libunwindstack does the same (`MapInfo::CreateFileMemory`). The
-//! vDSO has no file but is never unmapped, so it is read in place. Other
-//! modules without a file are skipped.
+//! An in-process unwinder on Linux, Android and FreeBSD has to answer two
+//! questions. How does it notice that modules were loaded or unloaded, so
+//! that it knows when to rescan the module list? And what does it do about a
+//! module that is unloaded while a walk reads its unwind info?
+//!
+//! # Noticing loads and unloads
+//!
+//! Unlike dyld on macOS, the dynamic linkers don't call back on loads and
+//! unloads. glibc's `la_objopen` and `la_objclose` audit hooks only run in a
+//! process started with `LD_AUDIT`, and bionic has no such hooks. So the
+//! crate polls `dl_iterate_phdr` (see `dynamic_linker`). glibc, and bionic
+//! from API level 30, count loads and unloads in `dlpi_adds` and `dlpi_subs`.
+//! A scan stops at the first module if these counters haven't changed. The
+//! frame header caches of libgcc and LLVM's libunwind use the same counters.
+//! Without counters, `scan_loaded_modules` copies the whole list at most
+//! every 100 ms. `apply_module_scan` then compares each module's address and
+//! program headers with the ones it knows.
+//!
+//! # Unloading during a walk
+//!
+//! `dlclose` can unmap a module at any time, even between a scan and the walk
+//! that uses it. There are three ways to deal with this.
+//!
+//! 1. Read the loaded module's memory and assume that it stays mapped. The
+//!    argument is that a module whose code is on the stack can't be unloaded
+//!    yet. The exception unwinders rely on this: libgcc, LLVM's libunwind and
+//!    nongnu libunwind find a frame's module inside a `dl_iterate_phdr`
+//!    callback, but read its unwind tables after the callback returns. This
+//!    crate can't do that, for two reasons. framehop reads module data
+//!    through Rust slices, and unmapping the memory of a slice that is in use
+//!    is undefined behavior. And a walk that goes wrong can produce a return
+//!    address in a module that was unloaded since the last scan. The walk
+//!    then reads that module's unmapped tables.
+//! 2. Run the whole walk inside a `dl_iterate_phdr` callback. glibc and
+//!    bionic hold the dynamic linker's lock during the callback, and
+//!    `dlclose` unmaps under the same lock, so every listed module stays
+//!    mapped. This crate doesn't do it, for three reasons. Bionic runs
+//!    library constructors under that lock, so the lock must be taken before
+//!    any lock that a constructor may take, such as a profiler's thread
+//!    registration lock. Taking them in the other order deadlocked Firefox on
+//!    a phone. The lock is also recursive, so a walk from inside `dlopen` can
+//!    see a half-updated list. That rules out walks of the current thread,
+//!    such as a stack recorded in a library constructor. And every walk
+//!    blocks `dlopen` and `dlclose` in all other threads.
+//! 3. Read each module's read-only segments from a second, read-only mapping
+//!    of its file, which only this crate unmaps. This crate does that. A
+//!    module that was unloaded since the last scan then gives wrong frames at
+//!    worst, never a read of unmapped memory, and a walk takes no lock besides
+//!    the one around the unwinder. libunwindstack does the same
+//!    (`MapInfo::CreateFileMemory`). Gecko's LUL also reads the file, but
+//!    converts the unwind info into its own tables when it adds the module.
+//!    The kernel maps the vDSO at exec and doesn't unmap it, so it is read in
+//!    place. This assumes that the process doesn't unmap or move the vDSO
+//!    itself, as checkpoint/restore tools such as CRIU do. Other modules
+//!    without a file are skipped.
+//!
+//! Option 3 makes walks safe against unloading, but it relies on one
+//! assumption that the crate can't check: nothing changes a mapped file while
+//! its mapping exists. This is the same assumption that makes
+//! `memmap2::Mmap::map` unsafe. On Linux, the unmodified pages of a
+//! `MAP_PRIVATE` mapping are shared with the page cache, so a later write to
+//! the file shows up in the mapping. That changes memory behind a Rust slice,
+//! which is undefined behavior. A file truncated in place makes reads past its
+//! new end raise SIGBUS. The checks in "Finding the file" only reject a file
+//! that was replaced before it was mapped.
+//!
+//! The crate accepts this assumption, as libunwindstack does. The dynamic
+//! linker maps the same files with `MAP_PRIVATE`, so changing a loaded
+//! library in place already corrupts the process's own code. Shared libraries
+//! and APKs are replaced, not changed in place, and on Android an app can't
+//! write to its APK or to system libraries. One difference remains: walks
+//! read pages such as `.eh_frame` that the process itself may never touch.
+//! So a truncation that the process would survive can crash it during a walk.
+//!
+//! # Finding the file
 //!
 //! The file is found through the process's memory map (`/proc/self/maps` on
 //! Linux and Android, `KERN_PROC_VMMAP` on FreeBSD), not `dlpi_name`, because
@@ -14,10 +83,6 @@
 //! `dlpi_name` is empty for the main executable. The opened file must be the
 //! one that is mapped, and its program header table must match the loaded
 //! module's, so a file replaced on disk is rejected.
-//!
-//! A mapped file that is truncated later makes reads past its new end raise
-//! SIGBUS. Shared libraries and APKs are replaced, not truncated in place, so
-//! this crate accepts that, as libunwindstack does.
 //!
 //! Crash reporters such as minidump-writer list each mapping of a file at
 //! file offset 0 as a module, so a minidump of a process with these mappings
