@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
+use std::ops::Range;
 use std::sync::Arc;
 
 use framehop::{
@@ -447,20 +448,34 @@ impl Unwinder {
     /// addresses. `sps` gets the stack pointer at each entry. The walk stops
     /// when unwinding fails or one of the buffers is full.
     ///
-    /// `stack_mem` is the thread's stack: it starts at the stack pointer of
-    /// `init_regs` and ends at or before the thread's stack base. Reads
-    /// outside of it fail, which ends the walk.
+    /// `stack` is the thread's stack: it usually starts at the stack pointer
+    /// of `init_regs` and ends at or before the thread's stack base. Reads
+    /// outside of it fail, which ends the walk. So do reads of the memory of
+    /// `pcs`, `sps` and `cache`, which the walk writes. They can lie in
+    /// `stack` when the thread walks its own stack.
+    ///
+    /// The walk reads `stack` word by word with volatile reads and never
+    /// creates a reference to it, so the stack can change while the walk
+    /// reads it. A write by another thread to a word that the walk reads at
+    /// the same time is still a data race in Rust's memory model, such as an
+    /// atomic flag on the stack of a suspended thread. No stable Rust
+    /// operation avoids that. In practice the read gives an old or new value,
+    /// and so possibly a wrong frame.
     ///
     /// This doesn't allocate or take locks, so it can run while the thread
     /// is suspended, whatever locks that thread holds.
     ///
     /// See the "Serialization contract" in the type documentation: this must
     /// not run concurrently with a method that takes `&mut self`.
+    ///
+    /// # Safety
+    ///
+    /// All of `stack` must stay mapped and readable until this returns.
     #[allow(clippy::similar_names)] // init_sp / init_ip are the natural names here
-    pub fn walk_stack_and_collect(
+    pub unsafe fn walk_stack_and_collect(
         &self,
         init_regs: &Regs,
-        stack_mem: &[usize],
+        stack: Range<*const usize>,
         cache: &mut UnwinderCache,
         pcs: &mut [usize],
         sps: &mut [usize],
@@ -473,16 +488,35 @@ impl Unwinder {
         let init_ip = init_regs.ip();
         let mut regs = init_regs.to_framehop_regs();
 
+        let address_range = |start: *const u8, len: usize| {
+            let start = start as u64;
+            start..start.saturating_add(len as u64)
+        };
+        let written = [
+            address_range(pcs.as_ptr().cast(), size_of_val(pcs)),
+            address_range(sps.as_ptr().cast(), size_of_val(sps)),
+            address_range((&raw const *cache).cast(), size_of::<UnwinderCache>()),
+        ];
+        let stack_start = stack.start as u64;
+        let stack_end = stack.end as u64;
+        let word_size = size_of::<usize>() as u64;
         let mut read_stack = |addr: u64| {
-            let offset = addr.checked_sub(init_sp).ok_or(())?;
-            if offset % 8 != 0 {
+            let word_end = addr.checked_add(word_size).ok_or(())?;
+            if addr < stack_start
+                || word_end > stack_end
+                || !addr.is_multiple_of(align_of::<usize>() as u64)
+                || written
+                    .iter()
+                    .any(|range| addr < range.end && word_end > range.start)
+            {
                 return Err(());
             }
-            let index = offset / 8;
-            stack_mem
-                .get(usize::try_from(index).map_err(|_| ())?)
-                .map(|val| *val as u64)
-                .ok_or(())
+            let offset = usize::try_from(addr - stack_start).map_err(|_| ())?;
+            // SAFETY: the word is aligned and inside `stack`, which the caller
+            // guarantees is readable, and it isn't part of the memory that
+            // `pcs`, `sps` or `cache` refer to.
+            let value = unsafe { stack.start.byte_add(offset).read_volatile() };
+            Ok(value as u64)
         };
 
         pcs[0] = init_ip as usize;
@@ -895,7 +929,15 @@ mod code_range_tests {
         let mut pcs = [0usize; 16];
         let mut sps = [0usize; 16];
         let mut cache = UnwinderCache::new();
-        let count = unwinder.walk_stack_and_collect(&regs, stack, &mut cache, &mut pcs, &mut sps);
+        let count = unsafe {
+            unwinder.walk_stack_and_collect(
+                &regs,
+                stack.as_ptr_range(),
+                &mut cache,
+                &mut pcs,
+                &mut sps,
+            )
+        };
         (0..count).map(|i| (pcs[i] as u64, sps[i] as u64)).collect()
     }
 
@@ -1009,7 +1051,7 @@ mod code_range_tests {
             ),
         ));
         // Reading the return address below the stack must fail, not panic.
-        let stack = vec![0usize; 8];
+        let stack = [0usize; 8];
         let frames = walk(&unwinder, &stack, 0x1000_0100, 0);
         assert!(frames.len() <= 2, "{frames:x?}");
     }
@@ -1017,13 +1059,21 @@ mod code_range_tests {
     #[test]
     fn empty_output_buffers() {
         let unwinder = Unwinder::new();
-        let stack = vec![0usize; 8];
+        let stack = [0usize; 8];
         #[cfg(not(target_arch = "x86_64"))]
         let regs = Regs::new(0x1000, 0, stack.as_ptr() as u64, 0);
         #[cfg(target_arch = "x86_64")]
         let regs = Regs::new(0x1000, stack.as_ptr() as u64, 0);
         let mut cache = UnwinderCache::new();
-        let count = unwinder.walk_stack_and_collect(&regs, &stack, &mut cache, &mut [], &mut []);
+        let count = unsafe {
+            unwinder.walk_stack_and_collect(
+                &regs,
+                stack.as_ptr_range(),
+                &mut cache,
+                &mut [],
+                &mut [],
+            )
+        };
         assert_eq!(count, 0);
     }
 }
@@ -1191,7 +1241,7 @@ mod elf_tests {
     #[test]
     fn walks_own_stack() {
         #[inline(never)]
-        fn walk(unwinder: &Unwinder, stack: &[usize]) -> usize {
+        fn walk(unwinder: &Unwinder, stack: Range<*const usize>) -> usize {
             #[cfg(target_arch = "aarch64")]
             let (sp, regs) = {
                 let (pc, lr, sp, fp): (u64, u64, u64, u64);
@@ -1252,19 +1302,22 @@ mod elf_tests {
                 }
                 (sp, Regs::new(pc, ra, sp, fp))
             };
-            let start = (sp as usize - stack.as_ptr() as usize) / 8;
+            let stack = stack
+                .start
+                .wrapping_byte_add(sp as usize - stack.start as usize)
+                ..stack.end;
+            // The buffers and the cache are inside `stack`. The walk must not
+            // read them.
             let mut pcs = [0usize; 64];
             let mut sps = [0usize; 64];
             let mut cache = UnwinderCache::new();
-            unwinder.walk_stack_and_collect(&regs, &stack[start..], &mut cache, &mut pcs, &mut sps)
+            unsafe { unwinder.walk_stack_and_collect(&regs, stack, &mut cache, &mut pcs, &mut sps) }
         }
 
         // Stack memory from well below the current SP to well above it.
         let marker = 0u64;
         let here = (&raw const marker) as usize & !7;
-        let stack = unsafe {
-            std::slice::from_raw_parts((here - 0x4000) as *const usize, 0x4000 / 8 + 0x800)
-        };
+        let stack = (here - 0x4000) as *const usize..(here + 0x4000) as *const usize;
 
         let mut unwinder = Unwinder::new();
         refresh(&mut unwinder);

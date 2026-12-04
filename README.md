@@ -81,10 +81,11 @@ fn sample(
     let suspended = thread.suspend(); // Your code.
     let regs = Regs::new(suspended.pc, suspended.lr, suspended.sp, suspended.fp);
     // The stack from the thread's stack pointer to its stack base.
-    let stack: &[usize] = suspended.stack();
+    let stack: std::ops::Range<*const usize> = suspended.stack();
 
     // 3. Walk. This doesn't allocate or take locks.
-    let count = unwinder.walk_stack_and_collect(&regs, stack, cache, pcs, sps);
+    // SAFETY: the thread's stack stays mapped while the thread is suspended.
+    let count = unsafe { unwinder.walk_stack_and_collect(&regs, stack, cache, pcs, sps) };
     thread.resume();
     count
 }
